@@ -83,6 +83,96 @@ app.get("/api/monthly", (req, res) => {
 	}
 });
 
+// GET /api/receipts - list receipts with their items, newest first.
+// Optional filters: item (name contains), from/to (YYYY-MM-DD, inclusive),
+// min/max (total in pence, inclusive)
+app.get("/api/receipts", (req, res) => {
+	const { item, from, to, min, max } = req.query;
+	const conditions = [];
+	const params = [];
+
+	for (const [name, value, operator] of [
+		["from", from, ">="],
+		["to", to, "<="],
+	]) {
+		if (!value) continue;
+		if (!/^\d{4}-\d{2}-\d{2}$/.test(String(value))) {
+			return res
+				.status(400)
+				.json({ message: `Invalid '${name}' date. Use YYYY-MM-DD format.` });
+		}
+		conditions.push(`r.date ${operator} ?`);
+		params.push(String(value));
+	}
+
+	for (const [name, value, operator] of [
+		["min", min, ">="],
+		["max", max, "<="],
+	]) {
+		if (!value) continue;
+		if (!/^\d+$/.test(String(value))) {
+			return res.status(400).json({
+				message: `Invalid '${name}' total. Use a non-negative amount.`,
+			});
+		}
+		conditions.push(`r.total_amount ${operator} ?`);
+		params.push(Number(value));
+	}
+
+	if (item) {
+		// Match in a subquery so matching receipts still return all their items
+		conditions.push(
+			`EXISTS (
+				SELECT 1 FROM items m
+				WHERE m.receipt_id = r.id
+				AND instr(lower(m.item_name), lower(?)) > 0
+			)`,
+		);
+		params.push(String(item));
+	}
+
+	const where = conditions.length ? `WHERE ${conditions.join(" AND ")}` : "";
+
+	try {
+		const rows = db
+			.prepare(
+				`SELECT r.id, r.date, r.total_amount,
+				i.id AS item_id, i.item_name, i.item_price
+			FROM receipts r
+			LEFT JOIN items i ON i.receipt_id = r.id
+			${where}
+			ORDER BY r.date DESC, r.id DESC, i.id ASC`,
+			)
+			.all(...params);
+
+		const receipts = [];
+		for (const row of rows) {
+			let receipt = receipts.at(-1);
+			if (receipt?.id !== row.id) {
+				receipt = {
+					id: row.id,
+					date: row.date,
+					total_amount: row.total_amount,
+					items: [],
+				};
+				receipts.push(receipt);
+			}
+			if (row.item_id !== null) {
+				receipt.items.push({
+					id: row.item_id,
+					name: row.item_name,
+					price: row.item_price,
+				});
+			}
+		}
+
+		res.json({ receipts });
+	} catch (error) {
+		console.error(error);
+		return res.status(500).json({ message: error.message });
+	}
+});
+
 // POST /api/receipts - Add a new receipt and related items
 app.post("/api/receipts", (req, res) => {
 	const { date, total_amount, items } = req.body;
