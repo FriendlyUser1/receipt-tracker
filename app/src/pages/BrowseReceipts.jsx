@@ -9,7 +9,9 @@ const EMPTY_FILTERS = { item: "", from: "", to: "", min: "", max: "" };
 const formatPounds = (pence) => `£${(pence / 100).toFixed(2)}`;
 
 const formatDate = (date) => {
-	const [year, month, day] = date.split("-");
+	const [year, month, day] = String(date).split("-");
+	// Show malformed dates from older data as they are
+	if (!day) return String(date);
 	return `${day}/${month}/${year}`;
 };
 

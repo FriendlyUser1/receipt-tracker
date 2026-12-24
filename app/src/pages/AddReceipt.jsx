@@ -355,7 +355,7 @@ const AddReceipt = () => {
 			setItems([{ name: "", price: "" }]);
 		} catch (error) {
 			console.error(error.response?.data?.message || error);
-			alert("Error submitting receipt.");
+			alert(error.response?.data?.message || "Error submitting receipt.");
 		}
 	};
 

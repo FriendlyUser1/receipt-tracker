@@ -1,10 +1,57 @@
 const express = require("express");
-const cors = require("cors");
 const db = require("./database/db");
 
 const app = express();
-app.use(cors());
 app.use(express.json());
+
+// Upper bound for any single amount (£1,000,000 in pence). Keeps sums well
+// inside the integer range that can be read back from SQLite.
+const MAX_PENCE = 100_000_000;
+const MAX_NAME_LENGTH = 255;
+
+const isValidDate = (value) => {
+	if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value)) {
+		return false;
+	}
+	// Reject impossible dates such as 2026-02-30, which Date rolls over
+	const parsed = new Date(`${value}T00:00:00Z`);
+	return (
+		!Number.isNaN(parsed.getTime()) &&
+		parsed.toISOString().slice(0, 10) === value
+	);
+};
+
+// Returns an error message, or null if the receipt is valid
+const validateReceipt = ({ date, total_amount, items }) => {
+	if (!isValidDate(date)) {
+		return "Invalid date. Use YYYY-MM-DD format.";
+	}
+	if (
+		!Number.isInteger(total_amount) ||
+		total_amount < 0 ||
+		total_amount > MAX_PENCE
+	) {
+		return "Invalid total. Use a whole number of pence, up to £1,000,000.";
+	}
+	if (!Array.isArray(items)) {
+		return "Invalid items. Expected a list.";
+	}
+	for (const item of items) {
+		const name = item?.name;
+		if (
+			typeof name !== "string" ||
+			!name.trim() ||
+			name.length > MAX_NAME_LENGTH
+		) {
+			return `Invalid item name. Use 1 to ${MAX_NAME_LENGTH} characters.`;
+		}
+		// Negative prices are allowed for discounts and refunds
+		if (!Number.isInteger(item.price) || Math.abs(item.price) > MAX_PENCE) {
+			return "Invalid item price. Use a whole number of pence, up to £1,000,000.";
+		}
+	}
+	return null;
+};
 
 // GET /api/items - return unique items with latest price for autocomplete
 app.get("/api/items", (req, res) => {
@@ -32,7 +79,7 @@ app.get("/api/items", (req, res) => {
 		res.json({ items });
 	} catch (error) {
 		console.error(error);
-		return res.status(500).json({ message: error.message });
+		return res.status(500).json({ message: "Internal server error." });
 	}
 });
 
@@ -79,7 +126,7 @@ app.get("/api/monthly", (req, res) => {
 		res.json({ month, year, total_spend: row.total_spend });
 	} catch (error) {
 		console.error(error);
-		return res.status(500).json({ message: error.message });
+		return res.status(500).json({ message: "Internal server error." });
 	}
 });
 
@@ -169,14 +216,22 @@ app.get("/api/receipts", (req, res) => {
 		res.json({ receipts });
 	} catch (error) {
 		console.error(error);
-		return res.status(500).json({ message: error.message });
+		return res.status(500).json({ message: "Internal server error." });
 	}
 });
 
 // POST /api/receipts - Add a new receipt and related items
 app.post("/api/receipts", (req, res) => {
-	const { date, total_amount, items } = req.body;
+	const receipt = req.body ?? {};
+	const invalid = validateReceipt(receipt);
+	if (invalid) {
+		return res.status(400).json({ message: invalid });
+	}
 
+	const { date, total_amount, items } = receipt;
+
+	// All or nothing, so a failure can't leave a receipt without its items
+	db.exec("BEGIN");
 	try {
 		const receiptId = db
 			.prepare("INSERT INTO receipts (date, total_amount) VALUES (?, ?)")
@@ -190,11 +245,26 @@ app.post("/api/receipts", (req, res) => {
 			itemStmt.run(receiptId, name, price);
 		});
 
-		res.status(201).json({ message: "Receipt added successfully" });
+		db.exec("COMMIT");
 	} catch (error) {
-		console.error(error);
-		return res.status(500).json({ message: error.message });
+		if (db.isTransaction) db.exec("ROLLBACK");
+		throw error;
 	}
+
+	res.status(201).json({ message: "Receipt added successfully" });
+});
+
+// Log the details, but only send clients a generic message.
+// Express recognises error handlers by their four arguments.
+app.use((error, req, res, next) => {
+	if (res.headersSent) return next(error);
+
+	const status = error.status ?? 500;
+	if (status >= 400 && status < 500) {
+		return res.status(status).json({ message: "Invalid request." });
+	}
+	console.error(error);
+	res.status(500).json({ message: "Internal server error." });
 });
 
 const PORT = process.env.PORT ?? 5000;
